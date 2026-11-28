@@ -69,6 +69,26 @@ class _AllToAll(torch.autograd.Function):
         return None, grad_in, None, None
 
 
+def _check_grouped_mm_supported(device: torch.device) -> bool:
+    """One-time no_grad probe so forward/recompute under grad_ckpt never diverge."""
+    global _GROUPED_MM_WORKS
+    if _GROUPED_MM_WORKS is not None:
+        return _GROUPED_MM_WORKS
+    if _GROUPED_MM is None or device.type != "cuda":
+        _GROUPED_MM_WORKS = False
+        return False
+    with torch.no_grad():
+        try:
+            a = torch.zeros(16, 16, device=device, dtype=torch.bfloat16)
+            b = torch.zeros(2, 16, 16, device=device, dtype=torch.bfloat16)
+            offs = torch.tensor([8, 16], device=device, dtype=torch.int32)
+            _GROUPED_MM(a, b, offs=offs)
+            _GROUPED_MM_WORKS = True
+        except (RuntimeError, NotImplementedError):
+            _GROUPED_MM_WORKS = False
+    return _GROUPED_MM_WORKS
+
+
 def _grouped_expert_ffn(
     sorted_x: Tensor,
     expert_counts: Tensor,
@@ -77,8 +97,8 @@ def _grouped_expert_ffn(
 ) -> Tensor:
     """Compute SwiGLU FFN for tokens sorted by local expert index.
 
-    Uses native CUDA BF16 `F.grouped_mm` when supported, falling back to an exact
-    per-expert loop on CPU / FP32 or unaligned shapes.
+    Uses native CUDA BF16 `F.grouped_mm` / `torch._grouped_mm` when supported,
+    falling back cleanly to an exact per-expert loop on CPU / FP32 / older SM.
     """
     M, D = sorted_x.shape
     if M == 0:
@@ -86,29 +106,23 @@ def _grouped_expert_ffn(
         zero_touch = (w_gate_up.sum() + w_down.sum()).to(sorted_x.dtype) * 0.0
         return sorted_x.new_zeros((0, D)) + zero_touch
 
-    global _GROUPED_MM_WORKS
     d_exp = w_down.shape[-1]
     use_grouped_mm = (
-        _GROUPED_MM is not None
-        and _GROUPED_MM_WORKS is not False
-        and sorted_x.is_cuda
+        sorted_x.is_cuda
         and sorted_x.dtype == torch.bfloat16
         and (D % 8 == 0)
         and (d_exp % 8 == 0)
+        and _check_grouped_mm_supported(sorted_x.device)
     )
     if use_grouped_mm:
+        assert _GROUPED_MM is not None
         offs = expert_counts.cumsum(0, dtype=torch.int32)
         w_gu = w_gate_up if w_gate_up.dtype == sorted_x.dtype else w_gate_up.to(sorted_x.dtype)
         w_dn = w_down if w_down.dtype == sorted_x.dtype else w_down.to(sorted_x.dtype)
-        try:
-            gu = _GROUPED_MM(sorted_x, w_gu.transpose(1, 2), offs=offs)
-            gate, up = gu.chunk(2, dim=-1)
-            hidden = F.silu(gate) * up
-            out = _GROUPED_MM(hidden, w_dn.transpose(1, 2), offs=offs)
-            _GROUPED_MM_WORKS = True
-            return out
-        except (RuntimeError, NotImplementedError):
-            _GROUPED_MM_WORKS = False
+        gu = _GROUPED_MM(sorted_x, w_gu.transpose(1, 2), offs=offs)
+        gate, up = gu.chunk(2, dim=-1)
+        hidden = F.silu(gate) * up
+        return _GROUPED_MM(hidden, w_dn.transpose(1, 2), offs=offs)
 
     out = sorted_x.new_empty((M, D))
     counts_list = expert_counts.tolist()

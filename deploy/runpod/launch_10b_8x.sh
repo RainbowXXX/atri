@@ -26,6 +26,11 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export NCCL_ASYNC_ERROR_HANDLING=1
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+# On non-NVLink PCIe multi-GPU hosts (e.g. A40/L40S), set NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1 if NCCL hangs.
+if [[ "${PCIE_SAFE_NCCL:-0}" == "1" ]]; then
+  export NCCL_P2P_DISABLE=1
+  export NCCL_IB_DISABLE=1
+fi
 
 mkdir -p "${RUN_DIR}"
 
