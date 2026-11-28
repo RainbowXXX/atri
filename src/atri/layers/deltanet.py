@@ -123,28 +123,30 @@ def chunk_gated_delta_rule(
     if _fla_chunk_gdr is not None and q.is_cuda:
         if doc_ids is None:
             out, final_state = _fla_chunk_gdr(
-                q=q.transpose(1, 2),
-                k=k.transpose(1, 2),
-                v=v.transpose(1, 2),
-                g=g.transpose(1, 2),
-                beta=beta.transpose(1, 2),
+                q=q.transpose(1, 2).contiguous(),
+                k=k.transpose(1, 2).contiguous(),
+                v=v.transpose(1, 2).contiguous(),
+                g=g.transpose(1, 2).contiguous(),
+                beta=beta.transpose(1, 2).contiguous(),
+                scale=1.0,
                 initial_state=initial_state,
                 output_final_state=output_final_state,
             )
             return out.transpose(1, 2), final_state
         if initial_state is None and not output_final_state:
             cu_seqlens = doc_ids_to_cu_seqlens(doc_ids)
-            q_pack = q.transpose(1, 2).reshape(1, B * T, H, d_k)
-            k_pack = k.transpose(1, 2).reshape(1, B * T, H, d_k)
-            v_pack = v.transpose(1, 2).reshape(1, B * T, H, d_v)
-            g_pack = g.transpose(1, 2).reshape(1, B * T, H)
-            b_pack = beta.transpose(1, 2).reshape(1, B * T, H)
+            q_pack = q.transpose(1, 2).contiguous().reshape(1, B * T, H, d_k)
+            k_pack = k.transpose(1, 2).contiguous().reshape(1, B * T, H, d_k)
+            v_pack = v.transpose(1, 2).contiguous().reshape(1, B * T, H, d_v)
+            g_pack = g.transpose(1, 2).contiguous().reshape(1, B * T, H)
+            b_pack = beta.transpose(1, 2).contiguous().reshape(1, B * T, H)
             out_pack, _ = _fla_chunk_gdr(
                 q=q_pack,
                 k=k_pack,
                 v=v_pack,
                 g=g_pack,
                 beta=b_pack,
+                scale=1.0,
                 cu_seqlens=cu_seqlens,
                 output_final_state=False,
             )

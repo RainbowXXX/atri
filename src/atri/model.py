@@ -247,29 +247,44 @@ class AtriForCausalLM(nn.Module):
                     nn.init.normal_(_loc(block.ffn.shared_expert.down_proj.weight), mean=0.0, std=residual_std)
 
     def param_groups(self, weight_decay: float = 0.1) -> list[dict[str, Any]]:
-        """Separate 2D weight-decay matrices from 1D norms/biases/conv/embeddings."""
-        decay: list[nn.Parameter] = []
-        no_decay: list[nn.Parameter] = []
+        """Separate 2D weight-decay matrices from 1D norms/biases/conv/embeddings,
+        and keep FSDP2 DTensors in separate groups from local EP Tensors so
+        `AdamW(..., fused=True)` never mixes DTensor and Tensor in one fused call.
+        """
+        from torch.distributed.tensor import DTensor
+
+        decay_dt: list[nn.Parameter] = []
+        decay_loc: list[nn.Parameter] = []
+        no_decay_dt: list[nn.Parameter] = []
+        no_decay_loc: list[nn.Parameter] = []
         seen: set[int] = set()
         for name, param in self.named_parameters():
             if not param.requires_grad or id(param) in seen:
                 continue
             seen.add(id(param))
-            if (
+            is_no_decay = (
                 param.ndim < 2
                 or "embed_tokens" in name
                 or "norm" in name
                 or "conv" in name
                 or "bias" in name
                 or "A_log" in name
-            ):
-                no_decay.append(param)
+            )
+            is_dt = isinstance(param, DTensor)
+            if is_no_decay:
+                (no_decay_dt if is_dt else no_decay_loc).append(param)
             else:
-                decay.append(param)
-        return [
-            {"params": decay, "weight_decay": weight_decay},
-            {"params": no_decay, "weight_decay": 0.0},
-        ]
+                (decay_dt if is_dt else decay_loc).append(param)
+        groups: list[dict[str, Any]] = []
+        for params, wd in (
+            (decay_dt, weight_decay),
+            (decay_loc, weight_decay),
+            (no_decay_dt, 0.0),
+            (no_decay_loc, 0.0),
+        ):
+            if params:
+                groups.append({"params": params, "weight_decay": wd})
+        return groups
 
     def chunked_cross_entropy(
         self,
