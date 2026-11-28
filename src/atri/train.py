@@ -372,10 +372,6 @@ def _run_train(args: argparse.Namespace, parallel: ParallelContext) -> None:
         acc_aux = 0.0
 
         for micro in range(args.grad_accum):
-            # Under FSDP2, skip gradient reduce-scatter on intermediate micro-steps when supported
-            if use_fsdp and hasattr(model, "set_requires_gradient_sync"):
-                model.set_requires_gradient_sync(micro == args.grad_accum - 1)
-
             x, y, doc_ids = dataset.sample_batch(args.batch_size, device)
             with autocast_ctx():
                 out = model(
