@@ -125,9 +125,16 @@ def _grouped_expert_ffn(
     )
     if use_grouped_mm:
         assert _GROUPED_MM is not None
-        offs = expert_counts.cumsum(0, dtype=torch.int32)
-        w_gu = w_gate_up if w_gate_up.dtype == sorted_x.dtype else w_gate_up.to(sorted_x.dtype)
-        w_dn = w_down if w_down.dtype == sorted_x.dtype else w_down.to(sorted_x.dtype)
+        # Compact away 0-token experts so SM90 CUTLASS grouped_mm never sees empty groups
+        # (duplicate offsets in `offs` can corrupt memory or deadlock SM90 tile schedulers).
+        active_experts = torch.nonzero(expert_counts > 0, as_tuple=False).squeeze(-1)
+        active_counts = expert_counts.index_select(0, active_experts)
+        offs = active_counts.cumsum(0, dtype=torch.int32)
+        w_gu = w_gate_up.index_select(0, active_experts)
+        w_dn = w_down.index_select(0, active_experts)
+        if w_gu.dtype != sorted_x.dtype:
+            w_gu = w_gu.to(sorted_x.dtype)
+            w_dn = w_dn.to(sorted_x.dtype)
         gu = _GROUPED_MM(sorted_x, w_gu.transpose(1, 2), offs=offs)
         gate, up = gu.chunk(2, dim=-1)
         hidden = F.silu(gate) * up
