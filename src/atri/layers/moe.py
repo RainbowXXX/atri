@@ -9,7 +9,8 @@ import torch.nn.functional as F
 
 from ..config import AtriConfig
 
-_HAS_GROUPED_MM = hasattr(F, "grouped_mm")
+_GROUPED_MM = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
+_GROUPED_MM_WORKS: bool | None = None
 
 
 class _ScaleGrad(torch.autograd.Function):
@@ -85,9 +86,11 @@ def _grouped_expert_ffn(
         zero_touch = (w_gate_up.sum() + w_down.sum()).to(sorted_x.dtype) * 0.0
         return sorted_x.new_zeros((0, D)) + zero_touch
 
+    global _GROUPED_MM_WORKS
     d_exp = w_down.shape[-1]
     use_grouped_mm = (
-        _HAS_GROUPED_MM
+        _GROUPED_MM is not None
+        and _GROUPED_MM_WORKS is not False
         and sorted_x.is_cuda
         and sorted_x.dtype == torch.bfloat16
         and (D % 8 == 0)
@@ -97,10 +100,15 @@ def _grouped_expert_ffn(
         offs = expert_counts.cumsum(0, dtype=torch.int32)
         w_gu = w_gate_up if w_gate_up.dtype == sorted_x.dtype else w_gate_up.to(sorted_x.dtype)
         w_dn = w_down if w_down.dtype == sorted_x.dtype else w_down.to(sorted_x.dtype)
-        gu = F.grouped_mm(sorted_x, w_gu.transpose(1, 2), offs=offs)
-        gate, up = gu.chunk(2, dim=-1)
-        hidden = F.silu(gate) * up
-        return F.grouped_mm(hidden, w_dn.transpose(1, 2), offs=offs)
+        try:
+            gu = _GROUPED_MM(sorted_x, w_gu.transpose(1, 2), offs=offs)
+            gate, up = gu.chunk(2, dim=-1)
+            hidden = F.silu(gate) * up
+            out = _GROUPED_MM(hidden, w_dn.transpose(1, 2), offs=offs)
+            _GROUPED_MM_WORKS = True
+            return out
+        except (RuntimeError, NotImplementedError):
+            _GROUPED_MM_WORKS = False
 
     out = sorted_x.new_empty((M, D))
     counts_list = expert_counts.tolist()

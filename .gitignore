@@ -9,8 +9,8 @@ wheels/
 # Virtual environments
 .venv
 
-# Downloaded corpus and training checkpoints
-data/
-runs/
-results/
-.ccb/
+# Downloaded corpus and training checkpoints (root-anchored so src/atri/data is tracked!)
+/data/
+/runs/
+/results/
+/.ccb/
