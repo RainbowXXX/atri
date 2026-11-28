@@ -31,7 +31,12 @@ class _ScaleGrad(torch.autograd.Function):
 
 
 class _AllToAll(torch.autograd.Function):
-    """Differentiable unequal-split all_to_all_single for MoE token dispatch/combine."""
+    """Differentiable unequal-split all_to_all_single for MoE token dispatch/combine.
+
+    Synchronizes the local CUDA device before entering `ep_group` collectives so
+    FSDP2's async `default_pg` reduce-scatter stream cannot race with `mesh_ep`
+    NCCL kernels and trigger a dual-communicator deadlock under expert load skew.
+    """
 
     @staticmethod
     def forward(
@@ -44,6 +49,8 @@ class _AllToAll(torch.autograd.Function):
         ctx.group = group
         ctx.output_splits = output_splits
         ctx.input_splits = input_splits
+        if inp.is_cuda:
+            torch.cuda.synchronize(inp.device)
         out_rows = sum(output_splits)
         out = inp.new_empty((out_rows, *inp.shape[1:]))
         dist.all_to_all_single(
@@ -57,6 +64,8 @@ class _AllToAll(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: Tensor) -> tuple[None, Tensor, None, None]:
+        if grad_output.is_cuda:
+            torch.cuda.synchronize(grad_output.device)
         grad_in_rows = sum(ctx.input_splits)
         grad_in = grad_output.new_empty((grad_in_rows, *grad_output.shape[1:]))
         dist.all_to_all_single(
@@ -274,6 +283,8 @@ class MoELayer(nn.Module):
         device = flat.device
 
         # Exchange per-expert token counts across EP group: [ep_size, E_local]
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         send_counts_mat = counts.to(torch.int64).view(ep_size, E_local).contiguous()
         recv_counts_mat = torch.empty_like(send_counts_mat)
         dist.all_to_all_single(recv_counts_mat, send_counts_mat, group=self.ep_group)
