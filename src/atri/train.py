@@ -16,7 +16,7 @@ from torch import nn
 
 from .checkpoint import load_checkpoint, resolve_checkpoint_dir, save_checkpoint
 from .config import AtriConfig, PRESETS
-from .data import PackedShardDataset, prepare_hf_shards
+from .data import BUILTIN_RECIPES, CorpusSource, PackedShardDataset, prepare_hf_shards, prepare_mixed_shards
 from .distributed import (
     ParallelContext,
     build_parallel_model,
@@ -207,6 +207,28 @@ def cmd_prepare_hf(args: argparse.Namespace) -> None:
         dataset_config=args.config,
         split=args.split,
         text_field=args.text_field,
+        target_train_tokens=args.train_tokens,
+        target_val_tokens=args.val_tokens,
+        shard_tokens=args.shard_tokens,
+        batch_docs=args.batch_docs,
+        eos_token_id=args.eos_token_id,
+        vocab_size_override=args.vocab_size,
+    )
+    print(json.dumps(summary, indent=2), flush=True)
+
+
+def cmd_prepare_mix(args: argparse.Namespace) -> None:
+    """Stream & interleave multiple HuggingFace corpora by target weights into uint32 mmap shards."""
+    if args.recipe_file is not None:
+        raw = json.loads(args.recipe_file.read_text(encoding="utf-8"))
+        sources = [CorpusSource(**entry) for entry in raw]
+    else:
+        sources = BUILTIN_RECIPES[args.recipe]
+
+    summary = prepare_mixed_shards(
+        sources=sources,
+        output_dir=args.output,
+        tokenizer_ref=args.tokenizer,
         target_train_tokens=args.train_tokens,
         target_val_tokens=args.val_tokens,
         shard_tokens=args.shard_tokens,
@@ -544,6 +566,19 @@ def main() -> None:
     p_hf.add_argument("--eos-token-id", type=int, default=None)
     p_hf.add_argument("--vocab-size", type=int, default=None)
     p_hf.set_defaults(func=cmd_prepare_hf)
+
+    p_mix = sub.add_parser("prepare-mix", help="Stream & mix multiple HuggingFace corpora into weighted uint32 mmap shards")
+    p_mix.add_argument("--recipe", choices=sorted(BUILTIN_RECIPES), default="atri-mix-a")
+    p_mix.add_argument("--recipe-file", type=Path, default=None, help="Optional JSON list of CorpusSource dicts")
+    p_mix.add_argument("--tokenizer", type=str, default="Qwen/Qwen2.5-0.5B", help="HF repo id or local tokenizer.json")
+    p_mix.add_argument("--output", type=Path, required=True)
+    p_mix.add_argument("--train-tokens", type=int, default=5_000_000_000)
+    p_mix.add_argument("--val-tokens", type=int, default=20_000_000)
+    p_mix.add_argument("--shard-tokens", type=int, default=100_000_000)
+    p_mix.add_argument("--batch-docs", type=int, default=256)
+    p_mix.add_argument("--eos-token-id", type=int, default=151643)
+    p_mix.add_argument("--vocab-size", type=int, default=151936)
+    p_mix.set_defaults(func=cmd_prepare_mix)
 
     p_train = sub.add_parser("train", help="Train Atri (single-GPU, FSDP2 multi-GPU, or 2D FSDP2+EP multi-node)")
     p_train.add_argument("--preset", choices=sorted(PRESETS), default="10b-moe")

@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from atri import AtriConfig, AtriForCausalLM
 from atri.checkpoint import load_checkpoint, resolve_checkpoint_dir, save_checkpoint
-from atri.data import PackedShardDataset, build_mmap_shard
+from atri.data import BUILTIN_RECIPES, CorpusSource, PackedShardDataset, build_mmap_shard, prepare_mixed_shards
 from atri.distributed import (
     build_parallel_model,
     clip_grad_norm_distributed,
@@ -315,6 +315,54 @@ class TestDistributedInfrastructure(unittest.TestCase):
             res_x, res_y, _ = ds0_resumed.sample_batch(2, torch.device("cpu"))
             torch.testing.assert_close(res_x, next_x)
             torch.testing.assert_close(res_y, next_y)
+
+    def test_prepare_mixed_shards_weighted_interleaving(self) -> None:
+        sources = [
+            CorpusSource(name="en", dataset="mock/en", weight=0.6, text_field="text"),
+            CorpusSource(name="zh", dataset="mock/zh", weight=0.3, text_field="text"),
+            CorpusSource(name="code", dataset="mock/code", weight=0.1, text_field="content"),
+        ]
+
+        def _mock_stream(src: CorpusSource):
+            base_tok = {"en": 10, "zh": 20, "code": 30}[src.name]
+            for i in range(200):
+                yield {src.text_field: f"{base_tok} " * 25}
+
+        def _mock_tok(_ref: str):
+            def _enc(texts: list[str]) -> list[list[int]]:
+                return [[int(w) for w in t.split()] for t in texts]
+
+            return _enc, 128, 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            res = prepare_mixed_shards(
+                sources=sources,
+                output_dir=out,
+                tokenizer_ref="mock",
+                target_train_tokens=6000,
+                target_val_tokens=1000,
+                shard_tokens=2500,
+                batch_docs=4,
+                eos_token_id=0,
+                vocab_size_override=128,
+                stream_factory=_mock_stream,
+                tokenizer_loader=_mock_tok,
+            )
+            tr = res["train"]
+            self.assertEqual(tr["total_tokens"], 6000)
+            self.assertGreaterEqual(len(tr["shards"]), 2)
+            fracs = {s["name"]: s["actual_fraction"] for s in tr["sources"]}
+            self.assertAlmostEqual(fracs["en"], 0.6, delta=0.08)
+            self.assertAlmostEqual(fracs["zh"], 0.3, delta=0.08)
+            self.assertAlmostEqual(fracs["code"], 0.1, delta=0.08)
+            # Confirm resulting shards load cleanly into PackedShardDataset
+            ds = PackedShardDataset(out, "train", seq_len=32, seed=1)
+            x, y, doc_ids = ds.sample_batch(2, torch.device("cpu"))
+            self.assertEqual(x.shape, (2, 32))
+            self.assertTrue(((x != 0) | (y == -100)).all())
+            # Also verify built-in Recipe A weights sum cleanly to 1.0
+            self.assertAlmostEqual(sum(s.weight for s in BUILTIN_RECIPES["atri-mix-a"]), 1.0, places=6)
 
     def test_memory_estimator_10b_and_40b(self) -> None:
         for preset, ws, ep, max_gib in [
