@@ -1,18 +1,25 @@
 [project]
-name = "ai"
-version = "0.1.0"
-description = "Streaming LSTM and external-memory experiment"
-readme = "README.md"
-requires-python = ">=3.14"
-dependencies = ["torch>=2.14"]
+name = "atri"
+version = "0.2.0"
+description = "Atri: Hybrid Gated-DeltaNet + GQA + Fine-Grained MoE backbone with native active observation"
+readme = "docs/architecture-40b.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "torch>=2.6",
+]
 
 [project.optional-dependencies]
-fineweb = ["datasets>=4", "tokenizers>=0.22"]
-teacher = ["transformers>=5,<6"]
+data = ["datasets>=4", "tokenizers>=0.22", "safetensors>=0.4"]
+cloud = [
+    "datasets>=4",
+    "tokenizers>=0.22",
+    "safetensors>=0.4",
+    "wandb>=0.19",
+]
 
 [project.scripts]
-ai = "ai.cli:main"
-ai-fineweb = "ai.fineweb:main"
+atri-train = "atri.train:main"
 
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13.0"]
