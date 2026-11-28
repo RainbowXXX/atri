@@ -121,13 +121,20 @@ def chunk_gated_delta_rule(
         return recurrent_gated_delta_rule(q, k, v, g, beta, initial_state, doc_ids, prev_doc_id)
 
     if _fla_chunk_gdr is not None and q.is_cuda:
+        # FLA Triton kernels require q, k, v to share identical dtype (e.g. bf16 under autocast)
+        # while log-decay g stays fp32 for accurate cumsum.
+        qk_dtype = v.dtype
+        q_fla = q.to(qk_dtype)
+        k_fla = k.to(qk_dtype)
+        g_fla = g.float()
+        b_fla = beta.to(qk_dtype)
         if doc_ids is None:
             out, final_state = _fla_chunk_gdr(
-                q=q.transpose(1, 2).contiguous(),
-                k=k.transpose(1, 2).contiguous(),
+                q=q_fla.transpose(1, 2).contiguous(),
+                k=k_fla.transpose(1, 2).contiguous(),
                 v=v.transpose(1, 2).contiguous(),
-                g=g.transpose(1, 2).contiguous(),
-                beta=beta.transpose(1, 2).contiguous(),
+                g=g_fla.transpose(1, 2).contiguous(),
+                beta=b_fla.transpose(1, 2).contiguous(),
                 scale=1.0,
                 initial_state=initial_state,
                 output_final_state=output_final_state,
@@ -135,11 +142,11 @@ def chunk_gated_delta_rule(
             return out.transpose(1, 2), final_state
         if initial_state is None and not output_final_state:
             cu_seqlens = doc_ids_to_cu_seqlens(doc_ids)
-            q_pack = q.transpose(1, 2).contiguous().reshape(1, B * T, H, d_k)
-            k_pack = k.transpose(1, 2).contiguous().reshape(1, B * T, H, d_k)
+            q_pack = q_fla.transpose(1, 2).contiguous().reshape(1, B * T, H, d_k)
+            k_pack = k_fla.transpose(1, 2).contiguous().reshape(1, B * T, H, d_k)
             v_pack = v.transpose(1, 2).contiguous().reshape(1, B * T, H, d_v)
-            g_pack = g.transpose(1, 2).contiguous().reshape(1, B * T, H)
-            b_pack = beta.transpose(1, 2).contiguous().reshape(1, B * T, H)
+            g_pack = g_fla.transpose(1, 2).contiguous().reshape(1, B * T, H)
+            b_pack = b_fla.transpose(1, 2).contiguous().reshape(1, B * T, H)
             out_pack, _ = _fla_chunk_gdr(
                 q=q_pack,
                 k=k_pack,
@@ -389,9 +396,10 @@ class GatedDeltaNet(nn.Module):
         k = F.silu(k_raw).view(B, T, self.num_k_heads, self.head_k_dim).transpose(1, 2)
         v = F.silu(v_raw).view(B, T, self.num_v_heads, self.head_v_dim).transpose(1, 2)
 
-        # L2-normalize Q and K so Householder operator (I - beta k k^T) is strictly non-expansive
-        q = F.normalize(q, p=2, dim=-1, eps=1e-6)
-        k = F.normalize(k, p=2, dim=-1, eps=1e-6)
+        # L2-normalize Q and K in FP32 so Householder operator (I - beta k k^T) is strictly non-expansive,
+        # then cast back to v.dtype (BF16 under autocast) so q, k, v share dtype for FLA Triton kernels.
+        q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(v.dtype)
+        k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(v.dtype)
 
         if self.v_per_k > 1:
             q = q.repeat_interleave(self.v_per_k, dim=1)
