@@ -175,7 +175,7 @@ def build_parallel_model(
         use_bf16 = parallel.device.type == "cuda" and precision == "bf16"
         mp_policy = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16 if use_bf16 else torch.float32,
-            reduce_dtype=torch.float32,
+            reduce_dtype=torch.bfloat16 if use_bf16 else torch.float32,
         )
 
         for block in model.model.layers:

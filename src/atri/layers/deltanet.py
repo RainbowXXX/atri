@@ -107,6 +107,7 @@ def chunk_gated_delta_rule(
     doc_ids: Tensor | None = None,
     prev_doc_id: Tensor | None = None,
     output_final_state: bool = True,
+    cu_seqlens: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Exact chunkwise WY-representation Gated Delta Rule (pure PyTorch, FP32 state math).
 
@@ -128,7 +129,7 @@ def chunk_gated_delta_rule(
         k_fla = k.to(qk_dtype)
         g_fla = g.float()
         b_fla = beta.to(qk_dtype)
-        if doc_ids is None:
+        if doc_ids is None and cu_seqlens is None:
             out, final_state = _fla_chunk_gdr(
                 q=q_fla.transpose(1, 2).contiguous(),
                 k=k_fla.transpose(1, 2).contiguous(),
@@ -141,7 +142,9 @@ def chunk_gated_delta_rule(
             )
             return out.transpose(1, 2), final_state
         if initial_state is None and not output_final_state:
-            cu_seqlens = doc_ids_to_cu_seqlens(doc_ids)
+            if cu_seqlens is None:
+                assert doc_ids is not None
+                cu_seqlens = doc_ids_to_cu_seqlens(doc_ids)
             q_pack = q_fla.transpose(1, 2).contiguous().reshape(1, B * T, H, d_k)
             k_pack = k_fla.transpose(1, 2).contiguous().reshape(1, B * T, H, d_k)
             v_pack = v.transpose(1, 2).contiguous().reshape(1, B * T, H, d_v)
@@ -256,8 +259,25 @@ def chunk_gated_delta_rule(
     return out.to(dtype), state.to(dtype)
 
 
+def precompute_conv_invalid_taps(doc_ids: Tensor, kernel_size: int) -> list[tuple[Tensor, Tensor]]:
+    """Precompute per-shift (b_idx, t_idx) pairs where causal conv taps cross an <EOS> doc boundary."""
+    _, T = doc_ids.shape
+    pairs: list[tuple[Tensor, Tensor]] = []
+    for shift in range(1, kernel_size):
+        if T > shift:
+            invalid = doc_ids[:, shift:] != doc_ids[:, :-shift]
+            idx = torch.nonzero(invalid, as_tuple=False)
+            b_idx = idx[:, 0]
+            t_idx = idx[:, 1] + shift
+        else:
+            b_idx = doc_ids.new_empty((0,), dtype=torch.long)
+            t_idx = doc_ids.new_empty((0,), dtype=torch.long)
+        pairs.append((b_idx, t_idx))
+    return pairs
+
+
 class _CausalDepthwiseConv1d(nn.Module):
-    """Short causal conv1d with streaming state and document-boundary isolation."""
+    """Short causal conv1d with streaming state and exact document-boundary isolation."""
 
     def __init__(self, channels: int, kernel_size: int) -> None:
         super().__init__()
@@ -273,6 +293,7 @@ class _CausalDepthwiseConv1d(nn.Module):
         x: Tensor,
         state: Tensor | None = None,
         doc_ids: Tensor | None = None,
+        conv_invalid: list[tuple[Tensor, Tensor]] | None = None,
     ) -> tuple[Tensor, Tensor]:
         # x: [B, T, C], state: [B, C, K-1]
         B, T, C = x.shape
@@ -287,23 +308,42 @@ class _CausalDepthwiseConv1d(nn.Module):
         full = torch.cat((hist, x_t), dim=-1)  # [B, C, T + K - 1]
         next_state = full[:, :, -(K - 1) :].contiguous() if K > 1 else full[:, :, :0]
 
-        if doc_ids is None:
-            y = F.conv1d(full, self.weight[:, None, :], self.bias, groups=C)
+        w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+        b = self.bias if self.bias.dtype == x.dtype else self.bias.to(x.dtype)
+
+        if doc_ids is None and conv_invalid is None:
+            y = F.conv1d(full, w[:, None, :], b, groups=C)
             return y.transpose(1, 2), next_state
 
-        # Document-isolated causal taps: never bleed across <EOS> boundaries
-        y = self.bias[None, :, None].expand(B, C, T).clone()
+        # Fast path when state is None: run ONE fused cuDNN F.conv1d, then subtract only the
+        # tiny (~0.3%) set of cross-document taps so zero tokens ever bleed across <EOS>.
+        if state is None:
+            y_bt = F.conv1d(full, w[:, None, :], b, groups=C).transpose(1, 2)  # [B, T, C]
+            pairs = conv_invalid if conv_invalid is not None else precompute_conv_invalid_taps(doc_ids, K)
+            for shift_idx, (b_idx, t_idx) in enumerate(pairs):
+                if b_idx.numel() == 0:
+                    continue
+                shift = shift_idx + 1
+                tap = K - 1 - shift
+                # Subtract the invalid previous-document tap contribution at (b_idx, t_idx, :)
+                bad_x = full[b_idx, :, t_idx + tap]  # [M, C]
+                delta = bad_x * w[:, tap].unsqueeze(0)  # [M, C]
+                y_bt = y_bt.index_put((b_idx, t_idx), -delta, accumulate=True)
+            return y_bt, next_state
+
+        # Fallback when streaming state is provided alongside doc_ids
+        assert doc_ids is not None
+        y = b[None, :, None].expand(B, C, T).clone()
         for tap in range(K):
             shift = K - 1 - tap
             sliced = full[:, :, tap : tap + T]
-            w = self.weight[:, tap][None, :, None]
+            wt = w[:, tap][None, :, None]
             if shift == 0:
-                y = y + sliced * w
+                y = y + sliced * wt
             else:
-                # Token at t only reads t - shift if within same doc and t >= shift (when state is None)
                 shifted_doc = F.pad(doc_ids[:, :-shift], (shift, 0), value=-1) if T > shift else torch.full_like(doc_ids, -1)
                 valid = (doc_ids == shifted_doc).to(x.dtype)[:, None, :]
-                y = y + (sliced * valid) * w
+                y = y + (sliced * valid) * wt
         return y.transpose(1, 2), next_state
 
 
@@ -379,17 +419,19 @@ class GatedDeltaNet(nn.Module):
         layer_state: DeltaNetLayerState | None = None,
         doc_ids: Tensor | None = None,
         use_cache: bool = False,
+        cu_seqlens: Tensor | None = None,
+        conv_invalid: list[tuple[Tensor, Tensor]] | None = None,
     ) -> tuple[Tensor, DeltaNetLayerState | None]:
         B, T, _ = x.shape
 
         q_raw, conv_q = self.q_conv(
-            self.q_proj(x), layer_state.conv_q if layer_state is not None else None, doc_ids
+            self.q_proj(x), layer_state.conv_q if layer_state is not None else None, doc_ids, conv_invalid
         )
         k_raw, conv_k = self.k_conv(
-            self.k_proj(x), layer_state.conv_k if layer_state is not None else None, doc_ids
+            self.k_proj(x), layer_state.conv_k if layer_state is not None else None, doc_ids, conv_invalid
         )
         v_raw, conv_v = self.v_conv(
-            self.v_proj(x), layer_state.conv_v if layer_state is not None else None, doc_ids
+            self.v_proj(x), layer_state.conv_v if layer_state is not None else None, doc_ids, conv_invalid
         )
 
         q = F.silu(q_raw).view(B, T, self.num_k_heads, self.head_k_dim).transpose(1, 2)
@@ -421,6 +463,7 @@ class GatedDeltaNet(nn.Module):
             initial_state=init_s,
             doc_ids=doc_ids,
             output_final_state=use_cache,
+            cu_seqlens=cu_seqlens,
         )
 
         # Per-head RMSNorm + SiLU output gate

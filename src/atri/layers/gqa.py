@@ -73,6 +73,7 @@ class GatedGQA(nn.Module):
         layer_state: GQALayerState | None = None,
         doc_ids: Tensor | None = None,
         use_cache: bool = False,
+        attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, GQALayerState | None]:
         B, T, _ = x.shape
 
@@ -92,7 +93,8 @@ class GatedGQA(nn.Module):
         next_state = GQALayerState(k, v) if use_cache else None
 
         kv_len = k.shape[2]
-        attn_mask = self._build_mask(T, kv_len, x.device, doc_ids)
+        if attn_mask is None or self.sliding_window is not None or layer_state is not None:
+            attn_mask = self._build_mask(T, kv_len, x.device, doc_ids)
         is_causal = attn_mask is None and T > 1 and T == kv_len
 
         out = F.scaled_dot_product_attention(

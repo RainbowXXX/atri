@@ -23,6 +23,7 @@ from .layers import (
     RotaryEmbedding,
     SwiGLU,
 )
+from .layers.deltanet import doc_ids_to_cu_seqlens, precompute_conv_invalid_taps
 
 
 def compute_doc_ids(input_ids: Tensor, eos_token_id: int) -> Tensor:
@@ -81,12 +82,30 @@ class AtriBlock(nn.Module):
         layer_state: Any = None,
         doc_ids: Tensor | None = None,
         use_cache: bool = False,
+        cu_seqlens: Tensor | None = None,
+        conv_invalid: list[tuple[Tensor, Tensor]] | None = None,
+        gqa_mask: Tensor | None = None,
     ) -> tuple[Tensor, Any, Tensor]:
         normed = self.input_norm(x)
         if self.layer_kind == "deltanet":
-            mixed, next_state = self.mixer(normed, layer_state=layer_state, doc_ids=doc_ids, use_cache=use_cache)
+            mixed, next_state = self.mixer(
+                normed,
+                layer_state=layer_state,
+                doc_ids=doc_ids,
+                use_cache=use_cache,
+                cu_seqlens=cu_seqlens,
+                conv_invalid=conv_invalid,
+            )
         else:
-            mixed, next_state = self.mixer(normed, cos=cos, sin=sin, layer_state=layer_state, doc_ids=doc_ids, use_cache=use_cache)
+            mixed, next_state = self.mixer(
+                normed,
+                cos=cos,
+                sin=sin,
+                layer_state=layer_state,
+                doc_ids=doc_ids,
+                use_cache=use_cache,
+                attn_mask=gqa_mask,
+            )
         x = x + mixed
 
         ffn_in = self.post_mixer_norm(x)
@@ -154,18 +173,58 @@ class AtriModel(nn.Module):
         next_states = [None] * self.config.num_layers if use_cache else None
         total_aux = x.new_zeros((), dtype=torch.float32)
 
+        # Precompute packed-document metadata ONCE per microbatch instead of inside every layer.
+        cu_seqlens: Tensor | None = None
+        conv_invalid: list[tuple[Tensor, Tensor]] | None = None
+        shared_gqa_mask: Tensor | None = None
+        if doc_ids is not None and cache is None and not use_cache:
+            cu_seqlens = doc_ids_to_cu_seqlens(doc_ids)
+            conv_invalid = precompute_conv_invalid_taps(doc_ids, self.config.dn_conv_kernel)
+            q_pos = torch.arange(T, device=device)[:, None]
+            k_pos = torch.arange(T, device=device)[None, :]
+            causal = k_pos <= q_pos
+            same_doc = doc_ids[:, :, None] == doc_ids[:, None, :]
+            shared_gqa_mask = causal[None, None, :, :] & same_doc[:, None, :, :]
+
         for i, block in enumerate(self.layers):
             prev_state = cache.layer_states[i] if cache is not None else None
             if self.gradient_checkpointing and self.training and not use_cache:
-                def _run(h: Tensor, c: Tensor, s: Tensor, d: Tensor | None, _blk=block):
-                    out_h, _, out_aux = _blk(h, c, s, layer_state=None, doc_ids=d, use_cache=False)
+                def _run(
+                    h: Tensor,
+                    c: Tensor,
+                    s: Tensor,
+                    d: Tensor | None,
+                    _blk=block,
+                    _cu=cu_seqlens,
+                    _ci=conv_invalid,
+                    _gm=shared_gqa_mask,
+                ):
+                    out_h, _, out_aux = _blk(
+                        h,
+                        c,
+                        s,
+                        layer_state=None,
+                        doc_ids=d,
+                        use_cache=False,
+                        cu_seqlens=_cu,
+                        conv_invalid=_ci,
+                        gqa_mask=_gm,
+                    )
                     return out_h, out_aux
 
                 x, aux = grad_checkpoint(_run, x, cos, sin, doc_ids, use_reentrant=False)
                 layer_next = None
             else:
                 x, layer_next, aux = block(
-                    x, cos=cos, sin=sin, layer_state=prev_state, doc_ids=doc_ids, use_cache=use_cache
+                    x,
+                    cos=cos,
+                    sin=sin,
+                    layer_state=prev_state,
+                    doc_ids=doc_ids,
+                    use_cache=use_cache,
+                    cu_seqlens=cu_seqlens,
+                    conv_invalid=conv_invalid,
+                    gqa_mask=shared_gqa_mask,
                 )
             total_aux = total_aux + aux
             if next_states is not None:
