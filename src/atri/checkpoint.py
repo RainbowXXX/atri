@@ -199,8 +199,30 @@ def load_checkpoint(
             no_dist=not parallel.is_distributed,
         )
         set_model_state_dict(model, state_container["model"], options=StateDictOptions(strict=True))
+        # PyTorch 2.8's `_split_optim_state_dict` indexes `state[fqn]` for every param in
+        # `param_groups` even when `strict=False`. Fill missing unused params (e.g. Stage-2
+        # `observer_heads`) with zero state so resume works seamlessly across PyTorch versions.
+        loaded_opt = state_container["optimizer"]
+        loaded_state = loaded_opt.setdefault("state", {})
+        param_map = dict(model.named_parameters())
+        sample_step = next((v["step"] for v in loaded_state.values() if isinstance(v, dict) and "step" in v), None)
+        for grp in loaded_opt.get("param_groups", []):
+            is_fused = bool(grp.get("fused", False))
+            for fqn in grp.get("params", []):
+                if fqn not in loaded_state and fqn in param_map:
+                    p = param_map[fqn]
+                    step_t = (
+                        sample_step.detach().clone().zero_()
+                        if sample_step is not None
+                        else torch.zeros((), dtype=torch.float32, device=p.device if is_fused else "cpu")
+                    )
+                    loaded_state[fqn] = {
+                        "step": step_t,
+                        "exp_avg": torch.zeros_like(p, memory_format=torch.preserve_format),
+                        "exp_avg_sq": torch.zeros_like(p, memory_format=torch.preserve_format),
+                    }
         set_optimizer_state_dict(
-            model, optimizer, state_container["optimizer"], options=StateDictOptions(strict=False)
+            model, optimizer, loaded_opt, options=StateDictOptions(strict=False)
         )
     else:
         shared_model, ep_model, shared_opt_state, ep_opt_state = _split_ep_state(model_sd, optim_sd)
